@@ -1,0 +1,19 @@
+# Copy this file to terraform.tfvars for LOCAL testing only.
+# In GitHub Actions these values come from Secrets/Variables instead.
+# NEVER commit a real terraform.tfvars (it is git-ignored).
+
+windows_server = "win-prod-01.corp.local"
+admin_user     = "Administrator"
+admin_password = "REPLACE_ME"
+
+dt_env_url      = "https://abc12345.live.dynatrace.com"
+installer_token = "dt0c01.REPLACE_ME"
+
+host_group      = "windows-servers"
+monitoring_mode = "fullstack"
+
+# WinRM defaults (uncomment to override)
+# winrm_port      = 5986
+# winrm_use_https = true
+# winrm_insecure  = true
+# winrm_use_ntlm  = true

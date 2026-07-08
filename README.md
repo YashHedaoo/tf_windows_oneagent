@@ -1,0 +1,213 @@
+# Install Dynatrace OneAgent on Windows Server — Terraform + GitHub Actions
+
+This project installs **Dynatrace OneAgent** onto an **existing Windows Server**,
+automatically, using **Terraform** and a **GitHub Actions** pipeline.
+
+You give it the name of a Windows Server (as a secret). When you run the pipeline,
+it connects to that server, downloads the OneAgent installer from your Dynatrace
+tenant, and installs it silently.
+
+> New to this repo? Read the whole README once, top to bottom. It assumes no prior
+> knowledge of Terraform, WinRM, or Dynatrace.
+
+---
+
+## 1. What this actually does (the big picture)
+
+Terraform is normally used to *create* servers. Here the server **already exists**,
+so Terraform is used only as a remote installer: it logs into the server over
+**WinRM** (Windows' remote-command channel, like SSH for Windows) and runs a
+PowerShell script that installs OneAgent.
+
+```
+   GitHub Actions (self-hosted runner, inside your network)
+                        │
+                        │  runs: terraform apply
+                        ▼
+                   Terraform
+                        │
+                        │  connects over WinRM (port 5986)
+                        ▼
+        ┌───────────────────────────────────────┐
+        │        Your Windows Server             │
+        │                                        │
+        │  install-oneagent.ps1 runs and:        │
+        │   1. checks if OneAgent already exists │
+        │   2. downloads the installer           │
+        │   3. installs it silently (--quiet)    │
+        │   4. verifies the service is running   │
+        └───────────────────────────────────────┘
+                        │
+                        ▼
+             Host appears in Dynatrace UI
+```
+
+The install steps mirror the official Dynatrace documentation:
+[Install OneAgent on Windows](https://docs.dynatrace.com/docs/ingest-from/dynatrace-oneagent/installation-and-operation/windows/installation/install-oneagent-on-windows).
+
+---
+
+## 2. Files in this repo
+
+| File | What it is |
+|------|------------|
+| `versions.tf` | Terraform + provider version requirements. |
+| `variables.tf` | All inputs (server name, credentials, Dynatrace details). |
+| `main.tf` | The core logic: connect over WinRM, copy the script, run it. |
+| `outputs.tf` | Prints a summary after install. |
+| `scripts/install-oneagent.ps1` | The PowerShell that runs **on the server** and installs OneAgent. |
+| `.github/workflows/deploy-oneagent.yml` | The GitHub Actions pipeline. |
+| `terraform.tfvars.example` | Template for local testing values. |
+
+---
+
+## 3. Before you start (prerequisites)
+
+You need **all four** of these, or it will not work:
+
+1. **A self-hosted GitHub Actions runner inside your network.**
+   GitHub's cloud runners **cannot reach** an on-prem server behind your firewall.
+   You must install a runner on a machine that *can* reach the target server.
+   ([GitHub docs: adding a self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/adding-self-hosted-runners))
+
+2. **WinRM enabled on the target Windows Server**, reachable from the runner.
+   Quick setup on the target (run in an elevated PowerShell — HTTPS recommended for production):
+   ```powershell
+   # Basic HTTP listener (lab/testing only):
+   winrm quickconfig -quiet
+   Enable-PSRemoting -Force
+
+   # Allow the runner to connect (adjust for HTTPS/5986 in production):
+   New-NetFirewallRule -Name "WinRM-HTTP" -DisplayName "WinRM HTTP" `
+     -Protocol TCP -LocalPort 5985 -Action Allow -Direction Inbound
+   ```
+   For production, configure an **HTTPS listener on 5986** with a certificate.
+
+3. **A Windows admin account** on the target server (OneAgent install needs admin rights).
+
+4. **A Dynatrace API token** with the **`InstallerDownload`** scope, plus your
+   **environment URL**.
+   - Environment URL looks like `https://<env-id>.live.dynatrace.com` (SaaS)
+     or `https://<host>/e/<env-id>` (Managed).
+   - Create the token in Dynatrace: **Access Tokens → Generate new token →** enable
+     **InstallerDownload**.
+
+---
+
+## 4. Configure secrets in GitHub
+
+Go to your repo → **Settings → Secrets and variables → Actions**.
+
+### Secrets (encrypted, for sensitive values)
+| Secret name | Example | What it is |
+|-------------|---------|------------|
+| `WINDOWS_SERVER` | `win-prod-01.corp.local` | The server to install on. |
+| `WIN_ADMIN_USER` | `Administrator` | Admin account on that server. |
+| `WIN_ADMIN_PASSWORD` | `••••••••` | Password for that account. |
+| `DT_ENV_URL` | `https://abc12345.live.dynatrace.com` | Your Dynatrace environment URL. |
+| `DT_INSTALLER_TOKEN` | `dt0c01.XXXX...` | Token with `InstallerDownload` scope. |
+
+### Variables (non-sensitive, under the "Variables" tab)
+| Variable name | Example | What it is |
+|---------------|---------|------------|
+| `DT_HOST_GROUP` | `windows-servers` | Dynatrace host group to tag this host with. |
+
+---
+
+## 5. How to run it
+
+**Option A — Manually (recommended for the first run):**
+1. Go to the **Actions** tab in GitHub.
+2. Select **"Install Dynatrace OneAgent"**.
+3. Click **Run workflow**, optionally pick a monitoring mode, and confirm.
+
+**Option B — Automatically:**
+Any push to `main` that changes a `.tf` file, the script, or the workflow will run it.
+
+---
+
+## 6. What the pipeline logs look like
+
+The pipeline runs these steps in order, each visible in the GitHub Actions log:
+
+1. **Checkout repository** – pulls the code.
+2. **Set up Terraform** – installs Terraform on the runner.
+3. **Terraform Init** – downloads the provider.
+4. **Terraform Format (check)** – style check (informational, never fails the run).
+5. **Terraform Validate** – checks the config is syntactically valid.
+6. **Terraform Plan** – shows what will happen.
+7. **Terraform Apply** – connects to the server and installs OneAgent.
+
+During **Apply**, the PowerShell script prints clear, staged output, for example:
+
+```
+========== Dynatrace OneAgent installation ==========
+[INFO] Target host    : WIN-PROD-01
+[INFO] Host group     : windows-servers
+[INFO] Monitoring mode: fullstack
+========== Stage 1/4  Check if OneAgent is already installed ==========
+[INFO] OneAgent not found. Continuing with a fresh install.
+========== Stage 2/4  Download the installer ==========
+[ OK ] Installer downloaded (78.4 MB) -> C:\Windows\Temp\Dynatrace-OneAgent-Windows.exe
+========== Stage 3/4  Install OneAgent (silent) ==========
+[ OK ] OneAgent installed successfully.
+========== Stage 4/4  Verify installation ==========
+[ OK ] Service 'Dynatrace OneAgent' is present (status: Running).
+========== Done — OneAgent deployment finished ==========
+```
+
+If OneAgent is **already installed**, Stage 1 detects it and exits cleanly —
+running the pipeline again is safe and won't break anything (it's *idempotent*).
+
+---
+
+## 7. Testing locally (optional)
+
+You can run it from your own machine instead of the pipeline:
+
+```bash
+cp terraform.tfvars.example terraform.tfvars   # then fill in real values
+terraform init
+terraform plan
+terraform apply
+```
+
+`terraform.tfvars` is git-ignored so your secrets never get committed.
+
+> **Note on state:** for team/CI use, configure a **remote backend** (Azure Blob,
+> AWS S3, or Terraform Cloud) so the Terraform state is shared and not lost between
+> pipeline runs. Local state is fine only for a quick personal test.
+
+---
+
+## 8. Common problems & fixes
+
+| Symptom | Likely cause | Fix |
+|---------|-------------|-----|
+| `timeout - last error: dial tcp ... connectex` | Runner can't reach the server, or WinRM is off/blocked. | Use a self-hosted runner inside the network; enable WinRM; open the firewall port. |
+| `http response error: 401` on connect | Wrong Windows username/password, or NTLM disabled. | Check `WIN_ADMIN_USER` / `WIN_ADMIN_PASSWORD`; keep `winrm_use_ntlm = true`. |
+| `Download failed ... 401` in Stage 2 | Bad Dynatrace token or missing scope. | Regenerate the token with the **InstallerDownload** scope; check `DT_ENV_URL`. |
+| Installer exit code not `0`/`3010` | Install error on the server. | Read the script output; check `C:\ProgramData\dynatrace\oneagent\log` on the server. |
+| Host doesn't appear in Dynatrace | Network/proxy blocks the agent from reaching Dynatrace. | Confirm the server can reach `DT_ENV_URL` outbound (443). |
+
+---
+
+## 9. Frequently asked questions
+
+**Q: Does this create the Windows Server?**
+No. The server must already exist. This only installs OneAgent onto it.
+
+**Q: Can I install on many servers?**
+This version targets one server (the `WINDOWS_SERVER` secret). To handle many,
+change `windows_server` to a list and loop with `for_each` in `main.tf`.
+
+**Q: What is a "host group"?**
+A label in Dynatrace used to group related hosts together for organization,
+alerting, and configuration. Set it via the `DT_HOST_GROUP` variable.
+
+**Q: Is re-running safe?**
+Yes. The script checks whether OneAgent is already installed and skips if so.
+
+**Q: Where does the server name come from?**
+The `WINDOWS_SERVER` GitHub secret → the `TF_VAR_windows_server` env var →
+Terraform's `var.windows_server` → the WinRM connection `host` in `main.tf`.

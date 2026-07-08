@@ -1,0 +1,10 @@
+# Terraform state (may contain sensitive values) — use a remote backend instead
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+
+# Real variable values / secrets — never commit
+terraform.tfvars
+*.auto.tfvars
+crash.log
