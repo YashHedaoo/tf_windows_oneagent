@@ -196,7 +196,16 @@ terraform apply
 
 **Q: Does this create the Windows Server?**
 No. The server must already exist. This only installs OneAgent onto it.
+**Q:  doesthis will install one agent on onprem windows server ?**
+Yes — if the prerequisites are in place. The Terraform + script logic itself is correct and will install OneAgent on an on-prem Windows Server. But it only works when these conditions are met, because the code can't create them for you:
 
+It WILL install, provided:
+
+1. Network path exists — the machine running terraform apply (your self-hosted GitHub runner) can actually reach the Windows Server. On-prem servers sit behind a firewall, so a GitHub cloud runner cannot reach them. You need a self-hosted runner inside the same network (or VPN). This is the #1 reason it would otherwise fail.
+2. WinRM is enabled on the target server and its port (5986/5985) is open to the runner. Terraform connects over WinRM — no WinRM, no connection.
+3. Valid admin credentials for that server (WIN_ADMIN_USER / WIN_ADMIN_PASSWORD). Install needs local admin rights.
+4. The server can reach the internet / your Dynatrace tenant outbound on 443 — to download the installer and, afterward, to send data to Dynatrace.
+5. Correct Dynatrace token + URL (InstallerDownload scope).
 **Q: Can I install on many servers?**
 This version targets one server (the `WINDOWS_SERVER` secret). To handle many,
 change `windows_server` to a list and loop with `for_each` in `main.tf`.
