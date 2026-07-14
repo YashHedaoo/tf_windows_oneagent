@@ -19,9 +19,15 @@ so Terraform is used only as a remote installer: it logs into the server over
 **WinRM** (Windows' remote-command channel, like SSH for Windows) and runs a
 PowerShell script that installs OneAgent.
 
+Terraform's **state** (its record of what it has done) is stored **remotely in a
+Terraform Cloud / Enterprise (TFE) workspace** — not in a local file. That means
+state is shared, locked, and versioned across pipeline runs and team members.
+
 ```
    GitHub Actions (self-hosted runner, inside your network)
                         │
+                        │  auth to TFE ──►  Terraform Cloud / Enterprise
+                        │                   (remote state, locked & versioned)
                         │  runs: terraform apply
                         ▼
                    Terraform
@@ -42,6 +48,13 @@ PowerShell script that installs OneAgent.
              Host appears in Dynatrace UI
 ```
 
+> **Important — workspace execution mode:** the TFE workspace **must be set to
+> "Local" execution** (or use a [TFC Agent](https://developer.hashicorp.com/terraform/cloud-docs/agents)
+> inside your network). Terraform needs to run *on your self-hosted runner* so it
+> can reach the on-prem server over WinRM. TFE's default *Remote* execution runs in
+> HashiCorp's cloud, which **cannot** reach a server behind your firewall. State is
+> still stored remotely either way — only the *execution* stays local.
+
 The install steps mirror the official Dynatrace documentation:
 [Install OneAgent on Windows](https://docs.dynatrace.com/docs/ingest-from/dynatrace-oneagent/installation-and-operation/windows/installation/install-oneagent-on-windows).
 
@@ -56,6 +69,8 @@ The install steps mirror the official Dynatrace documentation:
 | `main.tf` | The core logic: connect over WinRM, copy the script, run it. |
 | `outputs.tf` | Prints a summary after install. |
 | `scripts/install-oneagent.ps1` | The PowerShell that runs **on the server** and installs OneAgent. |
+| `scripts/generate_backend.ps1` | Generates `backend.tf` from the `TFE_*` values so state points at the right TFE workspace. |
+| `backend.tf` | **Auto-generated** at pipeline time (git-ignored). Configures the remote TFE backend. Do not edit or commit. |
 | `.github/workflows/deploy-oneagent.yml` | The GitHub Actions pipeline. |
 | `terraform.tfvars.example` | Template for local testing values. |
 
@@ -63,7 +78,7 @@ The install steps mirror the official Dynatrace documentation:
 
 ## 3. Before you start (prerequisites)
 
-You need **all four** of these, or it will not work:
+You need **all five** of these, or it will not work:
 
 1. **A self-hosted GitHub Actions runner inside your network.**
    GitHub's cloud runners **cannot reach** an on-prem server behind your firewall.
@@ -92,13 +107,24 @@ You need **all four** of these, or it will not work:
    - Create the token in Dynatrace: **Access Tokens → Generate new token →** enable
      **InstallerDownload**.
 
+5. **A Terraform Cloud / Enterprise account, organization, and workspace.**
+   The workspace stores the remote state and **must be set to "Local" execution
+   mode** (Workspace → **Settings → General → Execution Mode**) so Terraform runs on
+   your runner and can reach the server over WinRM. Create an API token
+   (**User Settings → Tokens**, or a Team token) for the pipeline to authenticate with.
+   ([TFC/E docs: workspaces](https://developer.hashicorp.com/terraform/cloud-docs/workspaces))
+
 ---
 
 ## 4. Configure secrets in GitHub
 
 Go to your repo → **Settings → Secrets and variables → Actions**.
 
-### Secrets (encrypted, for sensitive values)
+### Required secrets (all 9 must be set)
+These are the values the pipeline needs. Set them under the **Secrets** tab.
+
+**Target server + Dynatrace** (become Terraform variables via `TF_VAR_*`):
+
 | Secret name | Example | What it is |
 |-------------|---------|------------|
 | `WINDOWS_SERVER` | `win-prod-01.corp.local` | The server to install on. |
@@ -107,10 +133,25 @@ Go to your repo → **Settings → Secrets and variables → Actions**.
 | `DT_ENV_URL` | `https://abc12345.live.dynatrace.com` | Your Dynatrace environment URL. |
 | `DT_INSTALLER_TOKEN` | `dt0c01.XXXX...` | Token with `InstallerDownload` scope. |
 
-### Variables (non-sensitive, under the "Variables" tab)
-| Variable name | Example | What it is |
-|---------------|---------|------------|
-| `DT_HOST_GROUP` | `windows-servers` | Dynatrace host group to tag this host with. |
+**Terraform Cloud / Enterprise** (used for remote state — see `generate_backend.ps1`):
+
+| Secret name | Example | What it is |
+|-------------|---------|------------|
+| `TFE_TOKEN` | `xxxxx.atlasv1.xxxx...` | API token the CLI uses to authenticate to TFE/TFC. |
+| `TFE_HOSTNAME` | `app.terraform.io` | Your TFE/TFC host (no `https://`). SaaS = `app.terraform.io`. |
+| `TFE_ORGANIZATION` | `my-org` | The TFE organization that owns the workspace. |
+| `TFE_WORKSPACE` | `oneagent-dev` | The workspace that stores this environment's state. |
+
+That's everything — no repo Variables are required.
+
+### Optional settings (have built-in defaults — you usually leave these alone)
+The pipeline does **not** pass these, so they use the defaults defined in
+`variables.tf`. Change them only if you need something other than the default.
+
+| Setting | Default | How to change it |
+|---------|---------|------------------|
+| Host group | `windows-servers` | Edit `host_group` default in `variables.tf`. |
+| Monitoring mode | `fullstack` | Edit `monitoring_mode` default in `variables.tf`. |
 
 ---
 
@@ -119,7 +160,7 @@ Go to your repo → **Settings → Secrets and variables → Actions**.
 **Option A — Manually (recommended for the first run):**
 1. Go to the **Actions** tab in GitHub.
 2. Select **"Install Dynatrace OneAgent"**.
-3. Click **Run workflow**, optionally pick a monitoring mode, and confirm.
+3. Click **Run workflow** and confirm.
 
 **Option B — Automatically:**
 Any push to `main` that changes a `.tf` file, the script, or the workflow will run it.
@@ -131,12 +172,16 @@ Any push to `main` that changes a `.tf` file, the script, or the workflow will r
 The pipeline runs these steps in order, each visible in the GitHub Actions log:
 
 1. **Checkout repository** – pulls the code.
-2. **Set up Terraform** – installs Terraform on the runner.
-3. **Terraform Init** – downloads the provider.
-4. **Terraform Format (check)** – style check (informational, never fails the run).
-5. **Terraform Validate** – checks the config is syntactically valid.
-6. **Terraform Plan** – shows what will happen.
-7. **Terraform Apply** – connects to the server and installs OneAgent.
+2. **Set up Terraform** – installs Terraform on the runner and writes the CLI
+   credentials file so it can authenticate to TFE (`TFE_HOSTNAME` + `TFE_TOKEN`).
+3. **Generate backend config** – runs `scripts/generate_backend.ps1`, which writes
+   `backend.tf` pointing at your `TFE_WORKSPACE`.
+4. **Terraform Init** – connects to the **remote state** in the TFE workspace and
+   downloads the provider.
+5. **Terraform Format (check)** – style check (informational, never fails the run).
+6. **Terraform Validate** – checks the config is syntactically valid.
+7. **Terraform Plan** – shows what will happen.
+8. **Terraform Apply** – connects to the server and installs OneAgent.
 
 During **Apply**, the PowerShell script prints clear, staged output, for example:
 
@@ -163,20 +208,33 @@ running the pipeline again is safe and won't break anything (it's *idempotent*).
 
 ## 7. Testing locally (optional)
 
-You can run it from your own machine instead of the pipeline:
+You can run it from your own machine instead of the pipeline. Because state lives
+in TFE, first generate the backend, then init against it:
 
-```bash
+```powershell
+# 1. TFE connection details (same values as the GitHub secrets)
+$env:TFE_HOSTNAME     = "app.terraform.io"
+$env:TFE_ORGANIZATION = "my-org"
+$env:TFE_WORKSPACE    = "oneagent-dev"
+
+# 2. Log the CLI in to TFE (writes a local credentials file)
+terraform login          # or set $env:TF_TOKEN_app_terraform_io = "<TFE_TOKEN>"
+
+# 3. Generate backend.tf, then run Terraform
+powershell -ExecutionPolicy Bypass -File scripts/generate_backend.ps1
 cp terraform.tfvars.example terraform.tfvars   # then fill in real values
 terraform init
 terraform plan
 terraform apply
 ```
 
-`terraform.tfvars` is git-ignored so your secrets never get committed.
+`terraform.tfvars` and the generated `backend.tf` are git-ignored, so your secrets
+and backend config never get committed.
 
-> **Note on state:** for team/CI use, configure a **remote backend** (Azure Blob,
-> AWS S3, or Terraform Cloud) so the Terraform state is shared and not lost between
-> pipeline runs. Local state is fine only for a quick personal test.
+> **Note on state:** state is now stored **remotely in your TFE workspace** —
+> shared, locked, and versioned across every run. Remember the workspace must be in
+> **Local execution mode** (see the prerequisites) so `apply` runs on your machine
+> and can reach the target server over WinRM.
 
 ---
 
@@ -212,7 +270,8 @@ change `windows_server` to a list and loop with `for_each` in `main.tf`.
 
 **Q: What is a "host group"?**
 A label in Dynatrace used to group related hosts together for organization,
-alerting, and configuration. Set it via the `DT_HOST_GROUP` variable.
+alerting, and configuration. It defaults to `windows-servers`; change the
+`host_group` default in `variables.tf` if you need a different one.
 
 **Q: Is re-running safe?**
 Yes. The script checks whether OneAgent is already installed and skips if so.

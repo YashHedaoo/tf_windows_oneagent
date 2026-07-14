@@ -5,15 +5,6 @@ name: Install Dynatrace OneAgent
 #   - Automatically on push to main when the Terraform or script files change
 on:
   workflow_dispatch:
-    inputs:
-      monitoring_mode:
-        description: "Monitoring mode"
-        type: choice
-        default: "fullstack"
-        options:
-          - fullstack
-          - infra-only
-          - discovery
   push:
     branches: [main]
     paths:
@@ -36,16 +27,26 @@ jobs:
       TF_IN_AUTOMATION: "true"
       TF_INPUT: "false"
 
+      # --- Terraform Cloud / Enterprise (remote state) ---
+      # The CLI authenticates to your TFE/TFC instance with TFE_TOKEN; the
+      # hostname/org/workspace tell it WHICH remote workspace holds the state.
+      # These feed scripts/generate_backend.ps1, which writes backend.tf.
+      TFE_TOKEN: ${{ secrets.TFE_TOKEN }}
+      TFE_HOSTNAME: ${{ secrets.TFE_HOSTNAME }}
+      TFE_ORGANIZATION: ${{ secrets.TFE_ORGANIZATION }}
+      TFE_WORKSPACE: ${{ secrets.TFE_WORKSPACE }}
+      # Marks which environment this run targets (dev / qa / prod).
+      TFE_ENV: "dev"
+
       # Secrets -> Terraform variables. Terraform auto-maps TF_VAR_* to var.*
       TF_VAR_windows_server: ${{ secrets.WINDOWS_SERVER }}
       TF_VAR_admin_user: ${{ secrets.WIN_ADMIN_USER }}
       TF_VAR_admin_password: ${{ secrets.WIN_ADMIN_PASSWORD }}
       TF_VAR_dt_env_url: ${{ secrets.DT_ENV_URL }}
       TF_VAR_installer_token: ${{ secrets.DT_INSTALLER_TOKEN }}
-
-      # Non-secret settings (repo/organization Variables, not Secrets)
-      TF_VAR_host_group: ${{ vars.DT_HOST_GROUP }}
-      TF_VAR_monitoring_mode: ${{ github.event.inputs.monitoring_mode || 'fullstack' }}
+      # host_group and monitoring_mode are intentionally NOT passed here.
+      # They fall back to their defaults in variables.tf
+      # (host_group = "windows-servers", monitoring_mode = "fullstack").
 
     steps:
       - name: Checkout repository
@@ -55,7 +56,15 @@ jobs:
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: "1.9.5"
+          # Write the CLI credentials file so Terraform can talk to TFE/TFC.
+          cli_config_credentials_hostname: ${{ env.TFE_HOSTNAME }}
+          cli_config_credentials_token: ${{ env.TFE_TOKEN }}
 
+      # Generate backend.tf so state is stored in the TFE workspace for this env.
+      - name: Generate backend config
+        run: powershell -ExecutionPolicy Bypass -File scripts/generate_backend.ps1
+
+      # Init now connects to the REMOTE state in Terraform Cloud/Enterprise.
       - name: Terraform Init
         run: terraform init -no-color
 
